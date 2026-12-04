@@ -262,6 +262,7 @@ Verify modes:
 - Split uses title-aware grouping and writes separate base/update/DLC folders.
 - For large files, always use an output folder (`-o`) to avoid overwriting source content.
 - If the system temp drive is short on space, pass `--temp-dir` with a directory on a larger drive. The directory is created if needed and used for compression, decompression, and compressed-input merge/rename working files.
+- Level 3 verification (`--vertype lv3`) also uses `--temp-dir` when decompressing NCZ files for hashing. For `--verify`, the directory must already exist and be writable. If omitted, verification uses the OS default temporary directory.
 - If `--keys` is not set, the app also checks common default key locations.
 
 ## Parity Testing

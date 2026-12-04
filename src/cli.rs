@@ -149,8 +149,7 @@ pub struct Args {
 }
 
 pub fn dispatch(args: Args) -> Result<()> {
-    let temp_dir = crate::util::temp::prepare_dir(args.temp_dir.as_deref())?;
-    let temp_dir = temp_dir.as_deref();
+    let prepare_temp_dir = || crate::util::temp::prepare_dir(args.temp_dir.as_deref());
     let nutdb = NutdbStore::new(args.nutdb_cache_dir.as_deref(), args.nutdb_url.as_deref());
 
     if args.nutdb_refresh {
@@ -213,6 +212,7 @@ pub fn dispatch(args: Args) -> Result<()> {
     let mut key_store: Option<KeyStore> = None;
 
     if let Some(path) = &args.renamef {
+        let temp_dir = prepare_temp_dir()?;
         let ks = get_key_store(&mut key_store, args.keys.as_deref())?;
         let index = nutdb.ensure_index()?;
         let rename_options = RenameOptions::from_args(
@@ -221,13 +221,15 @@ pub fn dispatch(args: Args) -> Result<()> {
             args.noversion.as_deref(),
             args.dlcrname.as_deref(),
         );
-        let renamed = rename_target(path, ks, &index, rename_options, temp_dir)?;
+        let renamed = rename_target(path, ks, &index, rename_options, temp_dir.as_deref())?;
         println!("Renamed {} item(s)", renamed);
         return Ok(());
     }
 
     // Dispatch to the correct operation
     if let Some(files) = &args.direct_multi {
+        let temp_dir = prepare_temp_dir()?;
+        let temp_dir = temp_dir.as_deref();
         let ks = get_key_store(&mut key_store, args.keys.as_deref())?;
         let filtered_files: Vec<&str> = files
             .iter()
@@ -302,25 +304,39 @@ pub fn dispatch(args: Args) -> Result<()> {
     }
 
     if let Some(path) = &args.compress {
+        let temp_dir = prepare_temp_dir()?;
         let ks = get_key_store(&mut key_store, args.keys.as_deref())?;
         let output = make_output_path(path, &args.ofolder, &compress_ext(path));
         return crate::ops::compress::compress_with_temp_dir(
-            path, &output, args.level, ks, temp_dir,
+            path,
+            &output,
+            args.level,
+            ks,
+            temp_dir.as_deref(),
         );
     }
 
     if let Some(path) = &args.decompress {
+        let temp_dir = prepare_temp_dir()?;
         let output = make_output_path(path, &args.ofolder, &decompress_ext(path));
-        return crate::ops::decompress::decompress_with_temp_dir(path, &output, temp_dir);
+        return crate::ops::decompress::decompress_with_temp_dir(
+            path,
+            &output,
+            temp_dir.as_deref(),
+        );
     }
 
     if let Some(files) = &args.verify {
+        let temp_dir = crate::util::temp::require_dir(args.temp_dir.as_deref())?;
+        let temp_dir = temp_dir.as_deref();
         let ks = get_key_store(&mut key_store, args.keys.as_deref())?;
         let vertype = args.vertype.as_deref().unwrap_or("dec");
         if let Some(text_file) = args.text_file.as_deref() {
-            crate::ops::verify::verify_from_text_file(text_file, ks, vertype)?;
+            crate::ops::verify::verify_from_text_file_with_temp_dir(
+                text_file, ks, vertype, temp_dir,
+            )?;
         } else if let Some(path) = files.last() {
-            crate::ops::verify::verify(path, ks, vertype, None)?;
+            crate::ops::verify::verify_with_temp_dir(path, ks, vertype, None, temp_dir)?;
         }
         return Ok(());
     }

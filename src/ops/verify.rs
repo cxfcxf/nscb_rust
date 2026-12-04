@@ -12,7 +12,9 @@ use crate::crypto::hash;
 use crate::error::{NscbError, Result};
 use crate::formats::cnmt::Cnmt;
 use crate::formats::nca::{aes_ctr_transform_in_place, NcaHeader};
-use crate::formats::ncz::{decompress_ncz, NczReader};
+use crate::formats::ncz::{
+    decompress_ncz, NczBlockLayout, NczLayout, NczPayload, BLOCK_SIZE_RECORD_LEN,
+};
 use crate::formats::nsp::Nsp;
 use crate::formats::pfs0::Pfs0;
 use crate::formats::ticket::Ticket;
@@ -104,11 +106,21 @@ fn container_token(path: &str) -> &str {
 }
 
 pub fn verify(path: &str, ks: &KeyStore, vertype: &str, text_file: Option<&str>) -> Result<()> {
+    verify_with_temp_dir(path, ks, vertype, text_file, None)
+}
+
+pub fn verify_with_temp_dir(
+    path: &str,
+    ks: &KeyStore,
+    vertype: &str,
+    text_file: Option<&str>,
+    temp_dir: Option<&Path>,
+) -> Result<()> {
     let vt = normalize_vertype(vertype);
     let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
     match ext.as_str() {
-        "nsp" | "nsx" | "nsz" => verify_nsp(path, ks, vt, text_file),
-        "xci" | "xcz" => verify_xci(path, ks, vt, text_file),
+        "nsp" | "nsx" | "nsz" => verify_nsp(path, ks, vt, text_file, temp_dir),
+        "xci" | "xcz" => verify_xci(path, ks, vt, text_file, temp_dir),
         _ => Err(NscbError::UnsupportedFormat(format!(
             "Cannot verify .{} file",
             ext
@@ -117,6 +129,15 @@ pub fn verify(path: &str, ks: &KeyStore, vertype: &str, text_file: Option<&str>)
 }
 
 pub fn verify_from_text_file(text_file: &str, ks: &KeyStore, vertype: &str) -> Result<()> {
+    verify_from_text_file_with_temp_dir(text_file, ks, vertype, None)
+}
+
+pub fn verify_from_text_file_with_temp_dir(
+    text_file: &str,
+    ks: &KeyStore,
+    vertype: &str,
+    temp_dir: Option<&Path>,
+) -> Result<()> {
     let file_contents = std::fs::read_to_string(text_file)?;
     let first_line = file_contents
         .lines()
@@ -126,10 +147,16 @@ pub fn verify_from_text_file(text_file: &str, ks: &KeyStore, vertype: &str) -> R
         .ok_or_else(|| NscbError::InvalidData("verify text file is empty".into()))?;
     let path = std::fs::canonicalize(first_line)?;
     let path_str = path.to_string_lossy().to_string();
-    verify(&path_str, ks, vertype, Some(text_file))
+    verify_with_temp_dir(&path_str, ks, vertype, Some(text_file), temp_dir)
 }
 
-fn verify_nsp(path: &str, ks: &KeyStore, vertype: &str, text_file: Option<&str>) -> Result<()> {
+fn verify_nsp(
+    path: &str,
+    ks: &KeyStore,
+    vertype: &str,
+    text_file: Option<&str>,
+    temp_dir: Option<&Path>,
+) -> Result<()> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
     let nsp = Nsp::parse(&mut reader)?;
@@ -143,10 +170,24 @@ fn verify_nsp(path: &str, ks: &KeyStore, vertype: &str, text_file: Option<&str>)
         });
     }
 
-    run_verify(path, &entries, &mut reader, ks, vertype, text_file)
+    run_verify(
+        path,
+        &entries,
+        &mut reader,
+        ks,
+        vertype,
+        text_file,
+        temp_dir,
+    )
 }
 
-fn verify_xci(path: &str, ks: &KeyStore, vertype: &str, text_file: Option<&str>) -> Result<()> {
+fn verify_xci(
+    path: &str,
+    ks: &KeyStore,
+    vertype: &str,
+    text_file: Option<&str>,
+    temp_dir: Option<&Path>,
+) -> Result<()> {
     let file = File::open(path)?;
     let mut reader = BufReader::new(file);
     let xci = Xci::parse(&mut reader)?;
@@ -161,7 +202,15 @@ fn verify_xci(path: &str, ks: &KeyStore, vertype: &str, text_file: Option<&str>)
         });
     }
 
-    run_verify(path, &entries, &mut reader, ks, vertype, text_file)
+    run_verify(
+        path,
+        &entries,
+        &mut reader,
+        ks,
+        vertype,
+        text_file,
+        temp_dir,
+    )
 }
 
 fn run_verify<R: Read + Seek>(
@@ -171,6 +220,7 @@ fn run_verify<R: Read + Seek>(
     ks: &KeyStore,
     vertype: &str,
     text_file: Option<&str>,
+    temp_dir: Option<&Path>,
 ) -> Result<()> {
     let token = container_token(path);
     let mut feed = String::new();
@@ -190,8 +240,15 @@ fn run_verify<R: Read + Seek>(
             }
 
             if vertype == "lv3" {
-                let (hash_verdict, hash_output) =
-                    run_hash_test(entries, reader, ks, token, &header_info, sig_verdict)?;
+                let (hash_verdict, hash_output) = run_hash_test(
+                    entries,
+                    reader,
+                    ks,
+                    token,
+                    &header_info,
+                    sig_verdict,
+                    temp_dir,
+                )?;
                 print!("{}", hash_output);
                 feed.push_str(&hash_output);
                 if overall_verdict {
@@ -229,8 +286,15 @@ fn run_verify<R: Read + Seek>(
             let input = input.trim();
             if input == "1" {
                 println!();
-                let (_, hash_output) =
-                    run_hash_test(entries, reader, ks, token, &header_info, sig_verdict)?;
+                let (_, hash_output) = run_hash_test(
+                    entries,
+                    reader,
+                    ks,
+                    token,
+                    &header_info,
+                    sig_verdict,
+                    temp_dir,
+                )?;
                 print!("{}", hash_output);
                 feed.push_str(&hash_output);
                 break;
@@ -418,7 +482,7 @@ fn run_dec_test<R: Read + Seek>(
             let content_type = content_type_py(header.content_type_enum());
             out.push_str(&format!("{} - {}\n", title_id, content_type));
             // Python's verify_ncz returns True or 'ncz' (never False/corrupt)
-            let ncz_correct = verify_ncz(entry, &header, reader, ks, cnmt_title_id);
+            let ncz_correct = verify_ncz(entry, &header, reader, cnmt_title_id);
             if ncz_correct {
                 out.push_str(&format!("{}{}{tabs}  -> is CORRECT\n", tabs, entry.name));
             } else {
@@ -594,117 +658,277 @@ fn verify_ncz<R: Read + Seek>(
     entry: &ContainerEntry,
     header: &NcaHeader,
     reader: &mut R,
-    _ks: &KeyStore,
     cnmt_title_id: Option<u64>,
 ) -> bool {
-    let ncz = match NczReader::parse_at(reader, entry.abs_offset) {
-        Ok(n) => n,
-        Err(_) => return false,
-    };
-    // Python uses the CNMT package title ID to determine base (000) vs update (800).
-    // PROGRAM NCA headers always show the base title ID (xxx000), so we must use
-    // the CNMT-derived title ID to correctly classify the container.
+    // Prefer the package title ID: PROGRAM headers can carry the base title ID even in updates.
     let effective_title_id = cnmt_title_id.unwrap_or(header.title_id);
-    let title_id_hex = format!("{:016x}", effective_title_id);
-    let is_base = title_id_hex.ends_with("000");
+    verify_ncz_payload(entry, reader, effective_title_id).unwrap_or(false)
+}
 
-    // Python: for base titles, checkstarter = section[0].size only.
-    // The Python loop is: count+=1; if count==2: break; checkstarter+=s.size
-    // This means only section[0] is added; section[1] triggers the break before being added.
-    let checkstarter: u64 = if is_base {
-        ncz.sections.first().map(|s| s.size).unwrap_or(0)
+fn verify_ncz_payload<R: Read + Seek>(
+    entry: &ContainerEntry,
+    reader: &mut R,
+    title_id: u64,
+) -> Option<bool> {
+    let layout = NczLayout::read(reader, entry.abs_offset, entry.size)?;
+    let checkstarter = if title_id & 0xfff == 0 {
+        layout.first_section_size
     } else {
         0
     };
 
-    if reader.seek(SeekFrom::Start(ncz.data_start)).is_err() {
-        return false;
-    }
-
-    if ncz.is_stream {
-        let compressed_size = entry.size.saturating_sub(ncz.data_start - entry.abs_offset);
-        let mut compressed_data = vec![0u8; compressed_size as usize];
-        if reader.read_exact(&mut compressed_data).is_err() {
-            return false;
-        }
-
-        let python_check = |skip_bytes: u64| -> bool {
-            let mut decoder = match zstd::Decoder::new(&compressed_data[..]) {
-                Ok(d) => d,
-                Err(_) => return false,
-            };
-
-            if skip_bytes > 0 {
-                let block_size = 16384u64;
-                let test = (skip_bytes / block_size) as usize;
-                let mut skip_buf = vec![0u8; block_size as usize];
-                for _ in 0..=test {
-                    use std::io::Read as _;
-                    if decoder.read_exact(&mut skip_buf).is_err() {
-                        return false;
-                    }
-                }
-            }
-
-            let mut check_buf = vec![0u8; 16384];
-            use std::io::Read as _;
-            match decoder.read_exact(&mut check_buf) {
-                Ok(()) => {
-                    let b1_nonzero = check_buf[..32].iter().any(|&b| b != 0);
-                    let b2_zero = check_buf[32..64].iter().all(|&b| b == 0);
-                    b1_nonzero && b2_zero
-                }
-                Err(_) => false,
-            }
-        };
-
-        if python_check(checkstarter) {
-            true
-        } else {
-            // Some files only line up when checked from the start of the NCZ stream.
-            // Keep the Python-style base skip first, then fall back to the direct check.
-            python_check(0)
-        }
-    } else if let Some(block_table) = &ncz.block_table {
-        let block_size = 1usize << block_table.block_size_exponent;
-        let mut decompressed = Vec::new();
-        let mut total_decompressed: usize = 0;
-
-        for &comp_size in &block_table.block_sizes {
-            let mut compressed = vec![0u8; comp_size as usize];
-            if reader.read_exact(&mut compressed).is_err() {
-                break;
-            }
-            let decompressed_block = if comp_size as usize == block_size {
-                compressed
-            } else {
-                match zstd::decode_all(&compressed[..]) {
-                    Ok(d) => d,
-                    Err(_) => break,
-                }
-            };
-            decompressed.extend_from_slice(&decompressed_block);
-            total_decompressed += decompressed_block.len();
-
-            if total_decompressed as u64 >= checkstarter + 64 {
-                break;
-            }
-        }
-
-        if decompressed.len() < (checkstarter + 64) as usize {
-            return false;
-        }
-
-        let offset = checkstarter as usize;
-        let b1 = &decompressed[offset..offset + 32];
-        let b2 = &decompressed[offset + 32..offset + 64];
-        let b1_nonzero = b1.iter().any(|&b| b != 0);
-        let b2_zero = b2.iter().all(|&b| b == 0);
-        b1_nonzero && b2_zero
-    } else {
-        false
+    match layout.payload {
+        NczPayload::Stream {
+            data_start,
+            compressed_size,
+        } => Some(
+            check_ncz_stream(reader, data_start, compressed_size, checkstarter)?
+                || check_ncz_stream(reader, data_start, compressed_size, 0)?,
+        ),
+        NczPayload::Blocks(blocks) => check_ncz_blocks(reader, blocks, checkstarter),
     }
 }
+
+fn check_ncz_signature(bytes: &[u8; 64]) -> bool {
+    bytes[..32].iter().any(|&b| b != 0) && bytes[32..].iter().all(|&b| b == 0)
+}
+
+fn check_ncz_stream<R: Read + Seek>(
+    reader: &mut R,
+    data_start: u64,
+    compressed_size: u64,
+    skip_bytes: u64,
+) -> Option<bool> {
+    reader.seek(SeekFrom::Start(data_start)).ok()?;
+    let mut decoder = match zstd::Decoder::new(reader.take(compressed_size)) {
+        Ok(d) => d,
+        Err(_) => return Some(false),
+    };
+    let mut buf = [0; 16384];
+    if skip_bytes > 0 {
+        for _ in 0..=skip_bytes / buf.len() as u64 {
+            if decoder.read_exact(&mut buf).is_err() {
+                return Some(false);
+            }
+        }
+    }
+    if decoder.read_exact(&mut buf).is_err() || !check_ncz_signature(buf[..64].try_into().ok()?) {
+        return Some(false);
+    }
+
+    // The old read_exact checked that the entire compressed input was readable.
+    // Drain only raw bytes: any bytes in the decoder's buffer were already read.
+    let mut tail = decoder.finish().into_inner();
+    std::io::copy(&mut tail, &mut std::io::sink()).ok()?;
+    (tail.limit() == 0).then_some(true)
+}
+
+fn check_ncz_blocks<R: Read + Seek>(
+    reader: &mut R,
+    blocks: NczBlockLayout,
+    target_start: u64,
+) -> Option<bool> {
+    let mut table_pos = blocks.table_start;
+    let mut data_pos = blocks.data_start;
+    let target_end = target_start.checked_add(64)?;
+    let mut position = 0u64;
+    let mut check = [0; 64];
+    let mut scratch = [0; 16384];
+
+    while table_pos < blocks.data_start {
+        let compressed_size = blocks.compressed_size_at(reader, table_pos)?;
+        table_pos = table_pos.checked_add(BLOCK_SIZE_RECORD_LEN)?;
+        reader.seek(SeekFrom::Start(data_pos)).ok()?;
+        data_pos = data_pos.checked_add(compressed_size)?;
+        if data_pos > blocks.entry_end {
+            return None;
+        }
+
+        let limited = reader.take(compressed_size);
+        let block_end_limit = position.checked_add(blocks.block_size)?;
+        let mut collect = |block: &mut dyn Read| -> Option<()> {
+            loop {
+                let len = match block.read(&mut scratch) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => result.ok()?,
+                };
+                if len == 0 {
+                    return Some(());
+                }
+                let end = position.checked_add(len as u64)?;
+                if end > block_end_limit {
+                    return None;
+                }
+                let start = position.max(target_start);
+                let stop = end.min(target_end);
+                if start < stop {
+                    check[(start - target_start) as usize..(stop - target_start) as usize]
+                        .copy_from_slice(
+                            &scratch[(start - position) as usize..(stop - position) as usize],
+                        );
+                }
+                position = end;
+            }
+        };
+        if compressed_size == blocks.block_size {
+            let mut raw = limited;
+            collect(&mut raw)?;
+            if raw.limit() != 0 {
+                return None;
+            }
+        } else {
+            let mut decoder = zstd::Decoder::new(limited).ok()?;
+            collect(&mut decoder)?;
+            if decoder.finish().into_inner().limit() != 0 {
+                return None;
+            }
+        }
+        if position >= target_end {
+            return Some(check_ncz_signature(&check));
+        }
+    }
+    Some(false)
+}
+
+#[cfg(test)]
+mod ncz_verification_tests {
+    use super::*;
+    use crate::formats::ncz::{NCZBLOCK_MAGIC, NCZ_HEADER_LEN, NCZ_MAGIC};
+    use std::io::Cursor;
+
+    const PREFIX: usize = 17;
+    const BASE: u64 = 0x0100_1234_5678_9000;
+    const UPDATE: u64 = BASE + 0x800;
+
+    fn metadata(first_size: u64) -> Vec<u8> {
+        let mut bytes = vec![0; PREFIX + NCZ_HEADER_LEN];
+        bytes.extend_from_slice(NCZ_MAGIC);
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        let mut sections = [0; 128];
+        sections[8..16].copy_from_slice(&first_size.to_le_bytes());
+        sections[72..80].copy_from_slice(&u64::MAX.to_le_bytes());
+        bytes.extend_from_slice(&sections);
+        bytes
+    }
+
+    fn stream(first_size: u64, data: &[u8]) -> Vec<u8> {
+        let mut bytes = metadata(first_size);
+        bytes.extend(zstd::encode_all(data, 1).unwrap());
+        bytes
+    }
+
+    fn blocks(first_size: u64, exponent: u8, data: &[&[u8]]) -> Vec<u8> {
+        let mut bytes = metadata(first_size);
+        bytes.extend_from_slice(NCZBLOCK_MAGIC);
+        bytes.extend_from_slice(&[2, 0, 0, exponent]);
+        bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&((data.len() as u64) << exponent).to_le_bytes());
+        for block in data {
+            bytes.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        }
+        for block in data {
+            bytes.extend_from_slice(block);
+        }
+        bytes
+    }
+
+    fn check(bytes: &[u8], full_size: usize, title: u64) -> bool {
+        let entry = ContainerEntry {
+            name: "test.ncz".into(),
+            abs_offset: PREFIX as u64,
+            size: (full_size - PREFIX) as u64,
+        };
+        verify_ncz_payload(&entry, &mut Cursor::new(bytes), title).unwrap_or(false)
+    }
+
+    #[test]
+    fn stream_base_skip_update_and_retry() {
+        let mut data = vec![0; 3 * 16384];
+        data[2 * 16384] = 1;
+        let bytes = stream(16384, &data);
+        assert!(check(&bytes, bytes.len(), BASE));
+        assert!(!check(&bytes, bytes.len(), UPDATE));
+
+        for len in [16384, 3 * 16384] {
+            let mut data = vec![0; len];
+            data[0] = 1;
+            let bytes = stream(16384, &data);
+            assert!(check(&bytes, bytes.len(), UPDATE));
+            assert!(check(&bytes, bytes.len(), BASE));
+        }
+    }
+
+    #[test]
+    fn stream_requires_full_read_and_stays_within_entry() {
+        let mut data = [0; 16384];
+        data[0] = 1;
+        let short = stream(0, &data[..64]);
+        assert!(!check(&short, short.len(), UPDATE));
+
+        let frame = stream(0, &data);
+        assert!(!check(&frame, frame.len() - 1, UPDATE));
+        let mut bytes = frame.clone();
+        bytes.extend_from_slice(b"not a zstd frame");
+        assert!(check(&bytes, bytes.len(), UPDATE));
+        assert!(!check(&frame, bytes.len(), UPDATE));
+    }
+
+    #[test]
+    fn block_base_collects_across_three_blocks_and_has_no_retry() {
+        let mut data = [0; 96];
+        data[20..52].fill(1);
+        let bytes = blocks(20, 5, &[&data[..32], &data[32..64], &data[64..]]);
+        assert!(check(&bytes, bytes.len(), BASE));
+        assert!(!check(&bytes, bytes.len(), UPDATE));
+
+        let mut data = [0; 256];
+        data[0] = 1;
+        let compressed = zstd::encode_all(&data[..], 1).unwrap();
+        let bytes = blocks(160, 8, &[&compressed]);
+        assert!(check(&bytes, bytes.len(), UPDATE));
+        assert!(!check(&bytes, bytes.len(), BASE));
+    }
+
+    #[test]
+    fn block_rejects_bad_metadata_truncation_and_bad_frame() {
+        let mut data = [0; 256];
+        data[0] = 1;
+        let bytes = blocks(0, 8, &[&data]);
+        assert!(!check(&bytes[..bytes.len() - 1], bytes.len(), UPDATE));
+        assert!(!check(&bytes, bytes.len() - 1, UPDATE));
+        assert!(!check(&bytes, bytes.len() + 1, UPDATE));
+
+        let frame = zstd::encode_all(&data[..], 1).unwrap();
+        for invalid in [&frame[..frame.len() - 1], b"not zstd"] {
+            let bytes = blocks(0, 8, &[invalid]);
+            assert!(!check(&bytes, bytes.len(), UPDATE));
+        }
+
+        let bytes = blocks(u64::MAX, 8, &[&data]);
+        assert!(!check(&bytes, bytes.len(), BASE));
+        let mut malformed = bytes;
+        let block_header = metadata(0).len();
+        malformed[block_header + 12..block_header + 16].fill(0xff);
+        assert!(!check(&malformed, malformed.len(), UPDATE));
+        let count_pos = PREFIX + NCZ_HEADER_LEN + NCZ_MAGIC.len();
+        malformed[count_pos..count_pos + 8].fill(0xff);
+        assert!(!check(&malformed, malformed.len(), UPDATE));
+    }
+
+    #[test]
+    fn block_checks_physical_end_without_decoding_after_target() {
+        let mut data = [0; 256];
+        data[0] = 1;
+        let bytes = blocks(
+            0,
+            8,
+            &[&data, b"not a zstd frame", b"also not a zstd frame"],
+        );
+        assert!(check(&bytes, bytes.len(), UPDATE));
+        assert!(!check(&bytes[..bytes.len() - 1], bytes.len(), UPDATE));
+    }
+}
+
 fn check_program_or_meta_nca<R: Read + Seek>(
     entry: &ContainerEntry,
     header: &NcaHeader,
@@ -2048,6 +2272,7 @@ fn run_hash_test<R: Read + Seek>(
     token: &str,
     header_info: &[NcaSigInfo],
     did_verify: bool,
+    temp_dir: Option<&Path>,
 ) -> Result<(bool, String)> {
     let mut out = String::new();
     let mut verdict = true;
@@ -2080,7 +2305,7 @@ fn run_hash_test<R: Read + Seek>(
                 out.push('\n');
                 continue;
             }
-            let mut tmp = tempfile::tempfile()?;
+            let mut tmp = crate::util::temp::unnamed_file(temp_dir)?;
             if let Err(e) = decompress_ncz(reader, &mut tmp, nca_size, entry.abs_offset, entry.size)
             {
                 out.push_str(&format!("   > FILE IS CORRUPT (decompress error: {})\n", e));
@@ -2132,6 +2357,7 @@ fn run_hash_test<R: Read + Seek>(
                     title_info.as_ref().map(|h| h.nca_size),
                     &sha,
                     orig_header,
+                    temp_dir,
                 )
             } else {
                 None
@@ -2196,6 +2422,7 @@ fn compute_restored_file_sha<R: Read + Seek>(
     nca_size: Option<u64>,
     current_sha: &str,
     orig_header: &[u8],
+    temp_dir: Option<&Path>,
 ) -> Option<String> {
     use sha2::Digest as _;
 
@@ -2208,7 +2435,7 @@ fn compute_restored_file_sha<R: Read + Seek>(
 
     if entry.name.ends_with(".ncz") {
         let nca_size = nca_size?;
-        let mut tmp = tempfile::tempfile().ok()?;
+        let mut tmp = crate::util::temp::unnamed_file(temp_dir).ok()?;
         decompress_ncz(reader, &mut tmp, nca_size, entry.abs_offset, entry.size).ok()?;
         tmp.seek(SeekFrom::Start(0xC00)).ok()?;
         let mut buf = vec![0u8; 1024 * 1024];
