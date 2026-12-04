@@ -4,7 +4,6 @@ use byteorder::{LittleEndian, ReadBytesExt};
 
 use crate::crypto::hash;
 use crate::error::{NscbError, Result};
-use crate::formats::types;
 use crate::util::align::align_up;
 
 pub const HFS0_MAGIC: &[u8; 4] = b"HFS0";
@@ -111,8 +110,8 @@ impl Hfs0 {
             });
         }
 
-        let raw_header_size = 0x10 + (file_count as u64 * ENTRY_SIZE) + string_table_size as u64;
-        let header_size = align_up(raw_header_size, types::MEDIA_SIZE);
+        // The stored string table size already includes any header padding.
+        let header_size = 0x10 + (file_count as u64 * ENTRY_SIZE) + string_table_size as u64;
         let data_offset = offset + header_size;
 
         Ok(Self {
@@ -306,5 +305,26 @@ mod tests {
         assert_eq!(hfs0.data_offset, 0x200);
         let entry = hfs0.find("secure").unwrap();
         assert_eq!(hfs0.file_abs_offset(entry), 0x200);
+        assert_eq!(hfs0.read_file(&mut cur, "secure").unwrap(), [0xAB; 0x20]);
+    }
+
+    #[test]
+    fn test_parse_unaligned_header_uses_stored_size() {
+        let mut builder = Hfs0Builder::new();
+        builder.add_file("secure".to_string(), 4, [0; 32], 0);
+        let header = builder.build_header();
+        assert_eq!(header.len(), 0x57);
+
+        let offset = 0xF000;
+        let mut image = vec![0; offset];
+        image.extend_from_slice(&header);
+        image.extend_from_slice(b"data");
+
+        let mut cur = Cursor::new(image);
+        let hfs0 = Hfs0::parse_at(&mut cur, offset as u64).unwrap();
+        assert_eq!(hfs0.header_size, 0x57);
+        let entry = hfs0.find("secure").unwrap();
+        assert_eq!(hfs0.file_abs_offset(entry), 0xF057);
+        assert_eq!(hfs0.read_file(&mut cur, "secure").unwrap(), b"data");
     }
 }

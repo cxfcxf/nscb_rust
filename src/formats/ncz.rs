@@ -14,7 +14,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes128;
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use byteorder::{ByteOrder, LittleEndian, ReadBytesExt, WriteBytesExt};
 use indicatif::ProgressBar;
 
 use crate::error::{NscbError, Result};
@@ -25,8 +25,132 @@ pub const NCZ_MAGIC: &[u8; 8] = b"NCZSECTN";
 /// Magic bytes at the start of a block-based NCZ block table.
 pub const NCZBLOCK_MAGIC: &[u8; 8] = b"NCZBLOCK";
 
+pub(crate) const NCZ_HEADER_LEN: usize = 0x4000;
+const SECTION_HEADER_LEN: usize = 16;
+const SECTION_RECORD_LEN: u64 = 64;
+const SECTION_SIZE_OFFSET: u64 = 8;
+const BLOCK_HEADER_LEN: usize = 24;
+pub(crate) const BLOCK_SIZE_RECORD_LEN: u64 = 4;
+
 /// Zstd frame magic (little-endian).
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+
+pub(crate) struct NczLayout {
+    pub first_section_size: u64,
+    pub payload: NczPayload,
+}
+
+pub(crate) enum NczPayload {
+    Stream {
+        data_start: u64,
+        compressed_size: u64,
+    },
+    Blocks(NczBlockLayout),
+}
+
+pub(crate) struct NczBlockLayout {
+    pub table_start: u64,
+    pub data_start: u64,
+    pub entry_end: u64,
+    pub block_size: u64,
+}
+
+impl NczBlockLayout {
+    pub(crate) fn compressed_size_at<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        table_pos: u64,
+    ) -> Option<u64> {
+        Some(u64::from(u32::from_le_bytes(read_at(
+            reader,
+            table_pos,
+            self.data_start,
+        )?)))
+    }
+}
+
+impl NczLayout {
+    /// Read the layout within one entry without allocating from on-disk counts.
+    pub(crate) fn read<R: Read + Seek>(
+        reader: &mut R,
+        entry_start: u64,
+        entry_size: u64,
+    ) -> Option<Self> {
+        let entry_end = entry_start.checked_add(entry_size)?;
+        let sections = entry_start.checked_add(NCZ_HEADER_LEN as u64)?;
+        let section_table = sections.checked_add(SECTION_HEADER_LEN as u64)?;
+        let header = read_at::<SECTION_HEADER_LEN, _>(reader, sections, entry_end)?;
+        if &header[..8] != NCZ_MAGIC {
+            return None;
+        }
+        let section_count = u64::from_le_bytes(header[8..].try_into().ok()?);
+        let after_sections =
+            section_table.checked_add(section_count.checked_mul(SECTION_RECORD_LEN)?)?;
+        let magic = read_at::<{ ZSTD_MAGIC.len() }, _>(reader, after_sections, entry_end)?;
+        let first_section_size = if section_count == 0 {
+            0
+        } else {
+            u64::from_le_bytes(read_at(
+                reader,
+                section_table.checked_add(SECTION_SIZE_OFFSET)?,
+                entry_end,
+            )?)
+        };
+
+        let payload = if magic == ZSTD_MAGIC {
+            NczPayload::Stream {
+                data_start: after_sections,
+                compressed_size: entry_end.checked_sub(after_sections)?,
+            }
+        } else {
+            let header = read_at::<BLOCK_HEADER_LEN, _>(reader, after_sections, entry_end)?;
+            if &header[..8] != NCZBLOCK_MAGIC {
+                return None;
+            }
+            let header = NczBlockTable::from_header(header);
+            let block_size = 1u64.checked_shl(u32::from(header.block_size_exponent))?;
+            let block_count = u64::from(header.block_count);
+            let table_start = after_sections.checked_add(BLOCK_HEADER_LEN as u64)?;
+            let data_start =
+                table_start.checked_add(block_count.checked_mul(BLOCK_SIZE_RECORD_LEN)?)?;
+            let mut remaining = entry_end.checked_sub(data_start)?;
+            reader.seek(SeekFrom::Start(table_start)).ok()?;
+            for _ in 0..block_count {
+                remaining =
+                    remaining.checked_sub(u64::from(reader.read_u32::<LittleEndian>().ok()?))?;
+            }
+            if remaining != 0 {
+                return None;
+            }
+            // Confirm that even unread blocks fit within the physical input.
+            read_at::<1, _>(reader, entry_end.checked_sub(1)?, entry_end)?;
+            NczPayload::Blocks(NczBlockLayout {
+                table_start,
+                data_start,
+                entry_end,
+                block_size,
+            })
+        };
+        Some(Self {
+            first_section_size,
+            payload,
+        })
+    }
+}
+
+fn read_at<const N: usize, R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    end: u64,
+) -> Option<[u8; N]> {
+    if offset.checked_add(N as u64)? > end {
+        return None;
+    }
+    reader.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = [0; N];
+    reader.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
 
 /// NCZ section entry — describes one encrypted section of the NCA.
 #[derive(Debug, Clone)]
@@ -41,7 +165,7 @@ pub struct NczSection {
 
 impl NczSection {
     pub fn has_valid_range(&self) -> bool {
-        self.size > 0 && self.offset >= 0x4000
+        self.size > 0 && self.offset >= NCZ_HEADER_LEN as u64
     }
 }
 
@@ -56,6 +180,20 @@ pub struct NczBlockTable {
     pub decompressed_size: u64,
     /// Compressed sizes for each block.
     pub block_sizes: Vec<u32>,
+}
+
+impl NczBlockTable {
+    fn from_header(header: [u8; BLOCK_HEADER_LEN]) -> Self {
+        Self {
+            version: header[8],
+            block_type: header[9],
+            _unused: header[10],
+            block_size_exponent: header[11],
+            block_count: LittleEndian::read_u32(&header[12..16]),
+            decompressed_size: LittleEndian::read_u64(&header[16..24]),
+            block_sizes: Vec::new(),
+        }
+    }
 }
 
 /// Parse NCZ metadata from a reader.
@@ -84,7 +222,7 @@ impl NczReader {
         reader.seek(SeekFrom::Start(offset))?;
 
         // Read original NCA header (0x4000 bytes)
-        let mut nca_header = vec![0u8; 0x4000];
+        let mut nca_header = vec![0u8; NCZ_HEADER_LEN];
         reader.read_exact(&mut nca_header)?;
 
         // Check for section magic
@@ -126,7 +264,7 @@ impl NczReader {
 
         // Check what follows: block table or raw zstd stream?
         let after_sections = reader.stream_position()?;
-        let mut peek = [0u8; 4];
+        let mut peek = [0u8; ZSTD_MAGIC.len()];
         reader.read_exact(&mut peek)?;
 
         if peek == ZSTD_MAGIC {
@@ -156,37 +294,23 @@ impl NczReader {
     }
 
     fn parse_block_table<R: Read + Seek>(reader: &mut R) -> Result<NczBlockTable> {
-        let mut magic = [0u8; 8];
-        reader.read_exact(&mut magic)?;
-        if &magic != NCZBLOCK_MAGIC {
+        let mut header = [0; BLOCK_HEADER_LEN];
+        reader.read_exact(&mut header)?;
+        if &header[..8] != NCZBLOCK_MAGIC {
             return Err(NscbError::InvalidMagic {
                 expected: "NCZBLOCK".into(),
-                got: String::from_utf8_lossy(&magic).into_owned(),
+                got: String::from_utf8_lossy(&header[..8]).into_owned(),
             });
         }
 
-        let version = reader.read_u8()?;
-        let block_type = reader.read_u8()?;
-        let unused = reader.read_u8()?;
-        let block_size_exponent = reader.read_u8()?;
-        let block_count = reader.read_u32::<LittleEndian>()?;
-        let decompressed_size = reader.read_u64::<LittleEndian>()?;
-
-        let mut block_sizes = Vec::with_capacity(block_count as usize);
-        for _ in 0..block_count {
+        let mut table = NczBlockTable::from_header(header);
+        table.block_sizes.reserve(table.block_count as usize);
+        for _ in 0..table.block_count {
             let bs = reader.read_u32::<LittleEndian>()?;
-            block_sizes.push(bs);
+            table.block_sizes.push(bs);
         }
 
-        Ok(NczBlockTable {
-            version,
-            block_type,
-            _unused: unused,
-            block_size_exponent,
-            block_count,
-            decompressed_size,
-            block_sizes,
-        })
+        Ok(table)
     }
 
     /// Block size in bytes.
