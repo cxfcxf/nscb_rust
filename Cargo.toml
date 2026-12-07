@@ -22,3 +22,4 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rsa = "0.9"
+miniz_oxide = "0.9.1"
