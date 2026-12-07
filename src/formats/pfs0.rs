@@ -65,6 +65,7 @@ impl Pfs0 {
         let file_count = reader.read_u32::<LittleEndian>()? as usize;
         let string_table_size = reader.read_u32::<LittleEndian>()? as usize;
         let _padding = reader.read_u32::<LittleEndian>()?;
+        super::check_header_fits(reader, offset, file_count, ENTRY_SIZE, string_table_size)?;
 
         // Read entry table
         struct RawEntry {
@@ -271,6 +272,18 @@ impl Pfs0Builder {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn test_pfs0_rejects_header_past_end_of_data() {
+        // Stray "PFS0" bytes followed by a huge bogus file count must fail
+        // cleanly instead of attempting a multi-GB allocation.
+        let mut data = b"PFS0".to_vec();
+        data.extend_from_slice(&0x9908_0F4Du32.to_le_bytes());
+        data.extend_from_slice(&0x10u32.to_le_bytes());
+        data.extend_from_slice(&[0u8; 0x100]);
+        let err = Pfs0::parse_at(&mut Cursor::new(&data), 0);
+        assert!(matches!(err, Err(NscbError::InvalidData(_))));
+    }
 
     #[test]
     fn test_pfs0_builder_then_parse() {

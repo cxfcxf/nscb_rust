@@ -838,6 +838,9 @@ fn parse_control_nca_section(section_data: &[u8]) -> Option<ControlInfo> {
             return Some(info);
         }
     }
+    if let Some(info) = parse_compressed_nacp_info(section_data) {
+        return Some(info);
+    }
     let offset = find_langueblock_offset(section_data)?;
     let display_version = find_display_version(section_data, offset);
     let languages = collect_supported_languages(section_data, offset);
@@ -973,6 +976,21 @@ fn parse_control_info_from_section(section_data: &[u8]) -> Option<ControlInfo> {
     None
 }
 
+/// Find a NACP with a compressed title table at the usual control-section
+/// offsets. Plain-text tables are left to the language-block heuristics.
+fn parse_compressed_nacp_info(section_data: &[u8]) -> Option<ControlInfo> {
+    (0x14000usize..=0x18600)
+        .step_by(0x100)
+        .filter(|&off| {
+            section_data
+                .get(off..)
+                .and_then(crate::formats::nacp::decompress_title_table)
+                .is_some()
+        })
+        .find_map(|off| parse_nacp_info_at(section_data, off))
+        .filter(|info| is_plausible_title(&info.title))
+}
+
 fn parse_nacp_info(bytes: &[u8]) -> Option<ControlInfo> {
     parse_nacp_info_at(bytes, 0)
 }
@@ -1006,16 +1024,23 @@ fn parse_nacp_info_at(bytes: &[u8], base_offset: usize) -> Option<ControlInfo> {
         return None;
     }
 
+    // Newer SDKs compress the title table; the rest of the NACP is unchanged.
+    let expanded = crate::formats::nacp::decompress_title_table(&bytes[base_offset..]);
+    let (table, table_base) = match &expanded {
+        Some(table) => (table.as_slice(), 0),
+        None => (bytes, base_offset),
+    };
+
     let mut title = String::new();
     let mut publisher = String::new();
     let mut languages = Vec::new();
     for (idx, label) in LABELS.iter().enumerate() {
-        let start = base_offset + idx * ENTRY_SIZE;
-        if start + TITLE_SIZE + PUBLISHER_SIZE > bytes.len() {
+        let start = table_base + idx * ENTRY_SIZE;
+        if start + TITLE_SIZE + PUBLISHER_SIZE > table.len() {
             break;
         }
-        let raw_title = &bytes[start..start + TITLE_SIZE];
-        let raw_publisher = &bytes[start + TITLE_SIZE..start + TITLE_SIZE + PUBLISHER_SIZE];
+        let raw_title = &table[start..start + TITLE_SIZE];
+        let raw_publisher = &table[start + TITLE_SIZE..start + TITLE_SIZE + PUBLISHER_SIZE];
         let title_end = raw_title
             .iter()
             .position(|b| *b == 0)
