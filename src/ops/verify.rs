@@ -735,7 +735,6 @@ fn check_program_or_meta_nca<R: Read + Seek>(
         }
 
         let crypto_type = header.section_crypto_type(sec_idx);
-        let nonce = header.section_ctr_nonce(sec_idx);
 
         if crypto_type == 1 || crypto_type == 0 {
             if has_pfs0_magic(&buf) {
@@ -743,7 +742,7 @@ fn check_program_or_meta_nca<R: Read + Seek>(
             }
         } else if crypto_type == 3 {
             for key in &candidate_keys {
-                for &le in &[true, false] {
+                for (nonce, le) in ctr_variants(header, sec_idx) {
                     let mut dec = buf.clone();
                     aes_ctr_transform_in_place(key, &nonce, section_start, le, &mut dec);
                     if has_pfs0_magic(&dec) {
@@ -755,6 +754,22 @@ fn check_program_or_meta_nca<R: Read + Seek>(
     }
 
     false
+}
+
+/// Every (CTR nonce, counter endianness) combination to try for a section.
+/// The correct nonce is the FS-header value byte-reversed; the raw order is kept
+/// for parity. They only differ for non-zero nonces, as in update NCAs, where
+/// the raw order alone fails to decrypt.
+fn ctr_variants(header: &NcaHeader, sec_idx: usize) -> Vec<([u8; 8], bool)> {
+    let raw = header.section_ctr_nonce(sec_idx);
+    let mut reversed = raw;
+    reversed.reverse();
+    let mut out = vec![(raw, true), (raw, false)];
+    if reversed != raw {
+        out.push((reversed, true));
+        out.push((reversed, false));
+    }
+    out
 }
 
 fn has_pfs0_magic(buf: &[u8]) -> bool {
@@ -874,10 +889,9 @@ fn pr_noenc_check<R: Read + Seek>(
             continue;
         }
         let crypto_type = header.section_crypto_type(sec_idx);
-        let nonce = header.section_ctr_nonce(sec_idx);
         if crypto_type == 3 {
             for key in &candidate_keys {
-                for &le in &[true, false] {
+                for (nonce, le) in ctr_variants(header, sec_idx) {
                     let mut dec = buf.clone();
                     aes_ctr_transform_in_place(key, &nonce, section_start, le, &mut dec);
                     if &dec[..4] == b"PFS0" {
@@ -932,11 +946,10 @@ fn pr_noenc_check_dlc<R: Read + Seek>(
         }
 
         let crypto_type = header.section_crypto_type(sec_idx);
-        let nonce = header.section_ctr_nonce(sec_idx);
 
         if crypto_type == 3 {
             for key in &candidate_keys {
-                for &le in &[true, false] {
+                for (nonce, le) in ctr_variants(header, sec_idx) {
                     let mut dec = buf.clone();
                     aes_ctr_transform_in_place(
                         key,
@@ -1088,9 +1101,8 @@ fn read_meta_nca_cnmt<R: Read + Seek>(
             }
             keys
         };
-        let nonce = header.section_ctr_nonce(0);
         for key in &candidate_keys {
-            for &le in &[true, false] {
+            for (nonce, le) in ctr_variants(&header, 0) {
                 let mut dec = section_data.clone();
                 aes_ctr_transform_in_place(&key, &nonce, section_start, le, &mut dec);
                 if let Ok(cnmt) = extract_cnmt_from_section(&dec) {
@@ -1481,7 +1493,7 @@ fn restore_header_tr(
         )
     } else {
         format!(
-            "{}8000000000000000{}",
+            "{}80000000000000000{}",
             &format!("{:016x}", nca_id)[..13],
             cr2
         )
@@ -1790,10 +1802,9 @@ fn try_rsv_bruteforce<R: Read + Seek>(
         let section_plain = if crypto_type == 1 || crypto_type == 0 {
             section_enc.to_vec()
         } else {
-            let nonce = header.section_ctr_nonce(sec_idx);
             let mut decrypted = None;
             for key in &section_keys {
-                for &le in &[true, false] {
+                for (nonce, le) in ctr_variants(header, sec_idx) {
                     let mut dec = section_enc.to_vec();
                     aes_ctr_transform_in_place(key, &nonce, sec_start as u64, le, &mut dec);
                     if dec.len() > 4 && &dec[0..4] == b"PFS0" {
@@ -1958,10 +1969,9 @@ fn check_cnmt_hashes<R: Read + Seek>(
         let section_keys = header.decrypt_key_area(ks).unwrap_or([[0u8; 16]; 4]);
 
         let section_plain = if crypto_type == 3 {
-            let nonce = header.section_ctr_nonce(sec_idx);
             let mut decrypted = None;
             for key in &section_keys {
-                for &le in &[true, false] {
+                for (nonce, le) in ctr_variants(header, sec_idx) {
                     let mut dec = section_data.clone();
                     aes_ctr_transform_in_place(key, &nonce, sec_start as u64, le, &mut dec);
                     if dec.len() > 4 && &dec[0..4] == b"PFS0" {
