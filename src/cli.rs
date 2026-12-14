@@ -131,6 +131,11 @@ pub struct Args {
     #[arg(long = "level", default_value = "3")]
     pub level: i32,
 
+    /// Compress to block NCZ (1 MiB blocks) instead of one solid stream.
+    /// Block files can be read by emulators without decompressing first.
+    #[arg(long = "block")]
+    pub block: bool,
+
     /// I/O buffer size in bytes
     #[arg(long = "buffer", short = 'b')]
     pub buffer: Option<usize>,
@@ -304,8 +309,14 @@ pub fn dispatch(args: Args) -> Result<()> {
     if let Some(path) = &args.compress {
         let ks = get_key_store(&mut key_store, args.keys.as_deref())?;
         let output = make_output_path(path, &args.ofolder, &compress_ext(path));
+        let block_size_exponent = args.block.then_some(20);
         return crate::ops::compress::compress_with_temp_dir(
-            path, &output, args.level, ks, temp_dir,
+            path,
+            &output,
+            args.level,
+            block_size_exponent,
+            ks,
+            temp_dir,
         );
     }
 
