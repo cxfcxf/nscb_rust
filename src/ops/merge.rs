@@ -256,6 +256,7 @@ pub fn merge_with_temp_dir(
 
     // Filter deltas if requested
     if exclude_deltas {
+        mark_delta_fragments(&mut all_ncas, ks);
         let before = all_ncas.len();
         all_ncas.retain(|e| !e.is_delta);
         let removed = before - all_ncas.len();
@@ -1045,10 +1046,40 @@ fn aes_ctr_transform_with_counter_in_place(
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_best_title_groups, SelectedContent};
+    use super::{apply_delta_ids, pick_best_title_groups, MergeEntry, SelectedContent};
     use crate::formats::types::TitleType;
     use crate::ops::split::{GroupedEntry, TitleGroup};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn apply_delta_ids_matches_cnmt_ids_to_nca_names() {
+        let entry = |name: &str| MergeEntry {
+            source_path: String::new(),
+            nca_name: name.to_string(),
+            abs_offset: 0,
+            size: 0,
+            title_id: 0,
+            content_type: None,
+            is_delta: false,
+            source_is_nsp_like: true,
+            source_was_compressed: false,
+        };
+        let mut ncas = vec![
+            entry("0123456789ABCDEF0123456789ABCDEF.nca"),
+            entry("fedcba9876543210fedcba9876543210.ncz"),
+            entry("00000000000000000000000000000000.nca"),
+        ];
+        let ids: HashSet<String> = [
+            "0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        apply_delta_ids(&mut ncas, &ids);
+        let flags: Vec<bool> = ncas.iter().map(|e| e.is_delta).collect();
+        assert_eq!(flags, vec![true, true, false]);
+    }
 
     fn fake_group(title_id: u64, version: u32, title_type: Option<TitleType>) -> TitleGroup {
         TitleGroup {
@@ -1247,6 +1278,34 @@ fn aes_ctr_transform_in_place(key: &[u8; 16], nonce8: &[u8; 8], file_offset: u64
             cached_block_index = block_index;
         }
         *byte ^= cached_keystream[byte_in_block];
+    }
+}
+
+/// Flag the NCAs that a collected CNMT lists as delta fragments (content type 6).
+fn mark_delta_fragments(ncas: &mut [MergeEntry], ks: &KeyStore) {
+    let mut delta_ids = HashSet::new();
+    for meta in ncas.iter().filter(|e| e.nca_name.ends_with(".cnmt.nca")) {
+        let Ok(f) = File::open(&meta.source_path) else {
+            continue;
+        };
+        let mut reader = BufReader::new(f);
+        if let Some(cnmt) = parse_cnmt_from_meta_nca_at(&mut reader, meta.abs_offset, ks) {
+            for entry in cnmt.content_entries.iter().filter(|c| c.is_delta()) {
+                delta_ids.insert(entry.nca_id());
+            }
+        }
+    }
+    apply_delta_ids(ncas, &delta_ids);
+}
+
+fn apply_delta_ids(ncas: &mut [MergeEntry], delta_ids: &HashSet<String>) {
+    for nca in ncas.iter_mut() {
+        let id = nca
+            .nca_name
+            .trim_end_matches(".nca")
+            .trim_end_matches(".ncz")
+            .to_ascii_lowercase();
+        nca.is_delta = delta_ids.contains(&id);
     }
 }
 
