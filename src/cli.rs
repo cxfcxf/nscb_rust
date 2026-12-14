@@ -249,6 +249,7 @@ pub fn dispatch(args: Args) -> Result<()> {
             &args.ofolder,
             &merge_name,
         );
+        crate::util::io::ensure_output_is_not_input(Path::new(&output), &file_refs)?;
         return crate::ops::merge::merge_with_temp_dir(
             &file_refs,
             &output,
@@ -298,12 +299,14 @@ pub fn dispatch(args: Args) -> Result<()> {
     if let Some(path) = &args.direct_creation {
         let ks = get_key_store(&mut key_store, args.keys.as_deref())?;
         let output = make_output_path(path, &args.ofolder, &change_ext(path, &args.output_type));
+        crate::util::io::ensure_output_is_not_input(Path::new(&output), &[path])?;
         return crate::ops::convert::convert(path, &output, &args.output_type, ks);
     }
 
     if let Some(path) = &args.compress {
         let ks = get_key_store(&mut key_store, args.keys.as_deref())?;
         let output = make_output_path(path, &args.ofolder, &compress_ext(path));
+        crate::util::io::ensure_output_is_not_input(Path::new(&output), &[path])?;
         return crate::ops::compress::compress_with_temp_dir(
             path, &output, args.level, ks, temp_dir,
         );
@@ -311,6 +314,7 @@ pub fn dispatch(args: Args) -> Result<()> {
 
     if let Some(path) = &args.decompress {
         let output = make_output_path(path, &args.ofolder, &decompress_ext(path));
+        crate::util::io::ensure_output_is_not_input(Path::new(&output), &[path])?;
         return crate::ops::decompress::decompress_with_temp_dir(path, &output, temp_dir);
     }
 

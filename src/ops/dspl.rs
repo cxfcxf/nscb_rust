@@ -58,6 +58,7 @@ fn write_groups(
     for group in groups {
         let output_name = python_dspl_output_name(group, output_type);
         let output_path = Path::new(output_dir).join(output_name);
+        crate::util::io::ensure_output_is_not_input(&output_path, &[source_path])?;
         if should_emit_xci(group, output_type) {
             write_group_as_xci(source_path, &output_path, group, ks)?;
         } else {
