@@ -670,12 +670,18 @@ fn verify_ncz<R: Read + Seek>(
         let mut decompressed = Vec::new();
         let mut total_decompressed: usize = 0;
 
-        for &comp_size in &block_table.block_sizes {
+        for (index, &comp_size) in block_table.block_sizes.iter().enumerate() {
             let mut compressed = vec![0u8; comp_size as usize];
             if reader.read_exact(&mut compressed).is_err() {
                 break;
             }
-            let decompressed_block = if comp_size as usize == block_size {
+            let raw = crate::formats::ncz::block_is_stored_raw(
+                comp_size as u64,
+                index as u64,
+                block_size as u64,
+                block_table.decompressed_size,
+            );
+            let decompressed_block = if raw {
                 compressed
             } else {
                 match zstd::decode_all(&compressed[..]) {

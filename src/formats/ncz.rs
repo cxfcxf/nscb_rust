@@ -340,6 +340,21 @@ fn decompress_stream<R: Read, W: Write>(
     Ok(())
 }
 
+/// Whether a block is stored uncompressed: its stored size equals the size it
+/// decompresses to. That is the block size, or the remainder for a short
+/// final block (nsz stores any block raw when zstd does not make it smaller).
+pub(crate) fn block_is_stored_raw(
+    compressed_size: u64,
+    index: u64,
+    block_size: u64,
+    decompressed_size: u64,
+) -> bool {
+    let expected = decompressed_size
+        .saturating_sub(index.saturating_mul(block_size))
+        .min(block_size);
+    compressed_size == block_size || compressed_size == expected
+}
+
 /// Decompress block-based NCZ.
 fn decompress_blocks<R: Read, W: Write>(
     reader: &mut R,
@@ -349,7 +364,7 @@ fn decompress_blocks<R: Read, W: Write>(
     written: &mut u64,
     target: u64,
 ) -> Result<()> {
-    for &compressed_size in &block_table.block_sizes {
+    for (index, &compressed_size) in block_table.block_sizes.iter().enumerate() {
         if *written >= target {
             break;
         }
@@ -357,8 +372,13 @@ fn decompress_blocks<R: Read, W: Write>(
         let mut compressed = vec![0u8; compressed_size as usize];
         reader.read_exact(&mut compressed)?;
 
-        // Check if block is stored uncompressed (compressed_size == block_size)
-        let decompressed = if compressed_size as usize == block_size {
+        let raw = block_is_stored_raw(
+            compressed_size as u64,
+            index as u64,
+            block_size as u64,
+            block_table.decompressed_size,
+        );
+        let decompressed = if raw {
             compressed
         } else {
             zstd::decode_all(&compressed[..])
@@ -380,6 +400,7 @@ pub fn compress_nca<R: Read + Seek, W: Write + Seek>(
     nca_size: u64,
     sections: &[NczSection],
     compression_level: i32,
+    block_size_exponent: Option<u8>,
     pb: Option<&ProgressBar>,
 ) -> Result<()> {
     let nca_base = reader.stream_position()?;
@@ -422,20 +443,35 @@ pub fn compress_nca<R: Read + Seek, W: Write + Seek>(
         writer.write_all(&s.crypto_counter)?;
     }
 
-    if nca_size > 0x4000 {
-        let mut enc = zstd::stream::write::Encoder::new(writer, compression_level)
-            .map_err(|e| NscbError::Crypto(format!("zstd encoder init error: {e}")))?;
+    if nca_size <= 0x4000 {
+        return Ok(());
+    }
+
+    // Feed the payload (decrypted sections, raw gaps) to `out` in order.
+    let feed = |reader: &mut R, out: &mut dyn Write| -> Result<()> {
         let mut pos = 0x4000u64;
         for s in &out_sections {
             if s.offset > pos {
-                stream_range(reader, &mut enc, nca_base, pos, s.offset - pos, None, pb)?;
+                stream_range(reader, out, nca_base, pos, s.offset - pos, None, pb)?;
             }
-            stream_range(reader, &mut enc, nca_base, s.offset, s.size, Some(s), pb)?;
+            stream_range(reader, out, nca_base, s.offset, s.size, Some(s), pb)?;
             pos = s.offset.saturating_add(s.size);
         }
         if pos < nca_size {
-            stream_range(reader, &mut enc, nca_base, pos, nca_size - pos, None, pb)?;
+            stream_range(reader, out, nca_base, pos, nca_size - pos, None, pb)?;
         }
+        Ok(())
+    };
+
+    if let Some(exponent) = block_size_exponent {
+        let payload_size = nca_size - 0x4000;
+        let mut blocks = BlockWriter::begin(writer, payload_size, exponent, compression_level)?;
+        feed(reader, &mut blocks)?;
+        blocks.finish()?;
+    } else {
+        let mut enc = zstd::stream::write::Encoder::new(writer, compression_level)
+            .map_err(|e| NscbError::Crypto(format!("zstd encoder init error: {e}")))?;
+        feed(reader, &mut enc)?;
         enc.finish()
             .map_err(|e| NscbError::Crypto(format!("zstd stream finalize error: {e}")))?;
     }
@@ -443,7 +479,115 @@ pub fn compress_nca<R: Read + Seek, W: Write + Seek>(
     Ok(())
 }
 
-fn stream_range<R: Read + Seek, W: Write>(
+/// Writes the block-compressed NCZ payload: an NCZBLOCK header, a table of
+/// compressed block sizes, then the blocks. Each block is compressed on its
+/// own, a batch at a time in parallel, and stored raw when zstd does not make
+/// it smaller (the format used by nsz `--block`).
+struct BlockWriter<'a, W: Write + Seek> {
+    out: &'a mut W,
+    level: i32,
+    block_size: usize,
+    batch: usize,
+    table_pos: u64,
+    current: Vec<u8>,
+    pending: Vec<Vec<u8>>,
+    sizes: Vec<u32>,
+}
+
+impl<'a, W: Write + Seek> BlockWriter<'a, W> {
+    fn begin(out: &'a mut W, payload_size: u64, exponent: u8, level: i32) -> Result<Self> {
+        if !(14..=32).contains(&exponent) {
+            return Err(NscbError::InvalidData(format!(
+                "block size exponent {exponent} out of range (14-32)"
+            )));
+        }
+        let block_size = 1u64 << exponent;
+        let block_count = u32::try_from(payload_size.div_ceil(block_size))
+            .map_err(|_| NscbError::InvalidData("too many NCZ blocks".into()))?;
+
+        out.write_all(NCZBLOCK_MAGIC)?;
+        out.write_all(&[2, 1, 0, exponent])?; // version, type, unused, exponent
+        out.write_u32::<LittleEndian>(block_count)?;
+        out.write_u64::<LittleEndian>(payload_size)?;
+        let table_pos = out.stream_position()?;
+        out.write_all(&vec![0u8; block_count as usize * 4])?;
+
+        let batch = std::thread::available_parallelism().map_or(4, |n| n.get());
+        Ok(Self {
+            out,
+            level,
+            block_size: block_size as usize,
+            batch,
+            table_pos,
+            current: Vec::with_capacity(block_size as usize),
+            pending: Vec::new(),
+            sizes: Vec::with_capacity(block_count as usize),
+        })
+    }
+
+    fn flush_pending(&mut self) -> std::io::Result<()> {
+        let level = self.level;
+        let compressed: Vec<std::io::Result<Vec<u8>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .pending
+                .iter()
+                .map(|block| scope.spawn(move || zstd::bulk::compress(block, level)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("zstd block worker panicked"))
+                .collect()
+        });
+        for (raw, packed) in self.pending.drain(..).zip(compressed) {
+            let packed = packed?;
+            let stored = if packed.len() < raw.len() { &packed } else { &raw };
+            self.out.write_all(stored)?;
+            self.sizes.push(stored.len() as u32);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if !self.current.is_empty() {
+            let last = std::mem::take(&mut self.current);
+            self.pending.push(last);
+        }
+        self.flush_pending()?;
+        let end = self.out.stream_position()?;
+        self.out.seek(SeekFrom::Start(self.table_pos))?;
+        for size in &self.sizes {
+            self.out.write_u32::<LittleEndian>(*size)?;
+        }
+        self.out.seek(SeekFrom::Start(end))?;
+        Ok(())
+    }
+}
+
+impl<W: Write + Seek> Write for BlockWriter<'_, W> {
+    fn write(&mut self, mut data: &[u8]) -> std::io::Result<usize> {
+        let total = data.len();
+        while !data.is_empty() {
+            let take = (self.block_size - self.current.len()).min(data.len());
+            self.current.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.current.len() == self.block_size {
+                let next = Vec::with_capacity(self.block_size);
+                let full = std::mem::replace(&mut self.current, next);
+                self.pending.push(full);
+                if self.pending.len() >= self.batch {
+                    self.flush_pending()?;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn stream_range<R: Read + Seek, W: Write + ?Sized>(
     reader: &mut R,
     writer: &mut W,
     nca_base: u64,
@@ -477,4 +621,43 @@ fn stream_range<R: Read + Seek, W: Write>(
         abs += take as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod block_writer_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn noise(len: usize, mut seed: u32) -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn block_ncz_round_trips_including_short_raw_final_block() {
+        let mut nca = noise(0x4000, 1); // header, copied as-is
+        nca.extend(vec![0u8; 1 << 14]); // compressible block
+        nca.extend(noise(1 << 14, 2)); // incompressible: stored raw
+        nca.extend(noise(5000, 3)); // short final block: stored raw
+        let nca_size = nca.len() as u64;
+
+        let mut ncz = Cursor::new(Vec::new());
+        compress_nca(&mut Cursor::new(&nca), &mut ncz, nca_size, &[], 3, Some(14), None).unwrap();
+        let ncz = ncz.into_inner();
+
+        let parsed = NczReader::parse_at(&mut Cursor::new(&ncz), 0).unwrap();
+        let table = parsed.block_table.as_ref().expect("block table");
+        assert_eq!(table.block_size_exponent, 14);
+        assert_eq!(table.decompressed_size, nca_size - 0x4000);
+        assert!(table.block_sizes[0] < 1 << 14);
+        assert_eq!(&table.block_sizes[1..], &[1 << 14, 5000]);
+
+        let mut out = Cursor::new(Vec::new());
+        decompress_ncz(&mut Cursor::new(&ncz), &mut out, nca_size, 0, ncz.len() as u64).unwrap();
+        assert_eq!(out.into_inner(), nca);
+    }
 }
